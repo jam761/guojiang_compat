@@ -2,9 +2,9 @@
 
 -- 果酱的3v3血战服专属兼容与模式裁剪扩展包（guojiang_compat）
 -- 功能：
---   1. 无侵入提供 packages.hegemony.util 轻量垫片（仅在 hegemony 包被移除/缺失时生效），
---      解除 offline_new/pkg/piracy_s/skills/fubo.lua 对国战包的硬依赖，
---      避免直接修改 offline_new 源码导致后续 upgrade 冲突。
+--   1. 无侵入拦截 require("packages.hegemony.util")（仅在 hegemony 包被移除/缺失时生效），
+--      适配 FreeKill 沙盒（全局 package 已被置 nil），解除 offline_new/pkg/piracy_s/skills/fubo.lua
+--      对国战包的硬依赖，避免直接修改 offline_new 源码导致后续 upgrade 冲突。
 --   2. 在 Fk:addPostLoadFunc 中裁剪创房界面的游戏模式列表（只从 pkg.game_modes 移除，
 --      保留 Fk.game_modes[mode] 引用不置 nil，防止客户端缓存 preferedMode 报错）。
 -- 注意：本包目录名以 g 开头，按字母序先于 offline_new 加载。
@@ -12,13 +12,10 @@
 local extension = Package:new("guojiang_compat", Package.SpecialPack)
 
 -- ---------------------------------------------------------------------------
--- 1. packages.hegemony.util 轻量垫片（仅当真实 hegemony/util.lua 缺失时注册）
+-- 1. packages.hegemony.util 轻量垫片（适配 FreeKill 沙盒：package = nil）
 -- ---------------------------------------------------------------------------
 local function shouldInstallHegShim()
-  if package.loaded["packages.hegemony.util"] ~= nil then
-    return false
-  end
-  if package.preload["packages.hegemony.util"] ~= nil then
+  if _G and _G.__guojiang_compat_require_wrapped then
     return false
   end
   -- 若本地仍存在真实的国战包 util.lua，且 hegemony 未被禁用，则不抢占
@@ -46,50 +43,62 @@ local function shouldInstallHegShim()
   return true
 end
 
-if shouldInstallHegShim() then
-  package.preload["packages.hegemony.util"] = function()
-    local HegUtil = {}
+local function createHegUtilShim()
+  local HegUtil = {}
 
-    function HegUtil.getKingdom(player)
-      return player and player.kingdom or "unknown"
+  function HegUtil.getKingdom(player)
+    return player and player.kingdom or "unknown"
+  end
+
+  --- 与原版 hegemony/util.lua compareKingdomWith 等价的非国战轻量实现
+  ---@param from Player
+  ---@param to Player
+  ---@param diff? boolean
+  ---@param ignore_gouni? boolean
+  ---@return boolean
+  function HegUtil.compareKingdomWith(from, to, diff, ignore_gouni)
+    if from == to then
+      return not diff
     end
-
-    --- 与原版 hegemony/util.lua compareKingdomWith 等价的非国战轻量实现
-    ---@param from Player
-    ---@param to Player
-    ---@param diff? boolean
-    ---@param ignore_gouni? boolean
-    ---@return boolean
-    function HegUtil.compareKingdomWith(from, to, diff, ignore_gouni)
-      if from == to then
-        return not diff
-      end
-      if not from or not to then
-        return false
-      end
-      if from.kingdom == "unknown" or to.kingdom == "unknown" then
-        return false
-      end
-      if not ignore_gouni and from.getTableMark and to.getTableMark then
-        local fg = from:getTableMark("heg__gouni")
-        local tg = to:getTableMark("heg__gouni")
-        if (table and table.contains) then
-          if table.contains(fg, to) or table.contains(tg, from) then
-            return false
-          end
+    if not from or not to then
+      return false
+    end
+    if from.kingdom == "unknown" or to.kingdom == "unknown" then
+      return false
+    end
+    if not ignore_gouni and from.getTableMark and to.getTableMark then
+      local fg = from:getTableMark("heg__gouni")
+      local tg = to:getTableMark("heg__gouni")
+      if table and table.contains then
+        if table.contains(fg, to) or table.contains(tg, from) then
+          return false
         end
       end
-      local ret = HegUtil.getKingdom(from) == HegUtil.getKingdom(to)
-      if diff then
-        ret = not ret
-      end
-      return ret
     end
+    local ret = HegUtil.getKingdom(from) == HegUtil.getKingdom(to)
+    if diff then
+      ret = not ret
+    end
+    return ret
+  end
 
-    if fk and fk.qInfo then
-      fk.qInfo("[guojiang_compat] Installed packages.hegemony.util shim for offline_new compatibility.")
+  return HegUtil
+end
+
+if shouldInstallHegShim() then
+  local hegShim = createHegUtilShim()
+  local origRequire = require
+  if _G then
+    _G.__guojiang_compat_require_wrapped = true
+  end
+  require = function(modname, ...)
+    if modname == "packages.hegemony.util" then
+      return hegShim
     end
-    return HegUtil
+    return origRequire(modname, ...)
+  end
+  if fk and fk.qInfo then
+    fk.qInfo("[guojiang_compat] Wrapped require for packages.hegemony.util shim.")
   end
 end
 

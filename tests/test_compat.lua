@@ -1,4 +1,4 @@
--- 本地 Lua 5.4 单元测试：验证 guojiang_compat 垫片与模式裁剪逻辑
+-- 本地 Lua 5.4 单元测试：验证 guojiang_compat 沙盒（package = nil）垫片与模式裁剪逻辑
 
 local passed = 0
 local failed = 0
@@ -20,7 +20,11 @@ local function assertEq(a, b, msg)
   end
 end
 
--- 准备最小 FreeKill 模拟环境
+-- 模拟 FreeKill 沙盒：置 nil 全局 package！
+local savedRequire = require
+local savedPackage = package
+package = nil
+
 table.contains = function(tbl, val)
   if type(tbl) ~= "table" then return false end
   for _, v in ipairs(tbl) do
@@ -92,12 +96,14 @@ Fk.packages["tuifujiang"] = {
 
 local ext = dofile("init.lua")
 
-test("returns SpecialPack named guojiang_compat", function()
+test("works when global package is nil (FreeKill sandbox)", function()
+  assertEq(package, nil, "global package must stay nil")
   assertEq(ext.name, "guojiang_compat")
   assertEq(ext.type, Package.SpecialPack)
+  assertEq(_G.__guojiang_compat_require_wrapped, true)
 end)
 
-test("registers packages.hegemony.util shim and compareKingdomWith works", function()
+test("require('packages.hegemony.util') returns shim and compareKingdomWith works", function()
   local H = require("packages.hegemony.util")
   local p1 = { kingdom = "wei", getTableMark = function() return {} end }
   local p2 = { kingdom = "wei", getTableMark = function() return {} end }
@@ -115,9 +121,8 @@ end)
 
 test("compareKingdomWith respects heg__gouni mark defensively", function()
   local H = require("packages.hegemony.util")
-  local p1, p2
-  p2 = { kingdom = "wei", getTableMark = function() return {} end }
-  p1 = { kingdom = "wei", getTableMark = function(_, k) return k == "heg__gouni" and { p2 } or {} end }
+  local p2 = { kingdom = "wei", getTableMark = function() return {} end }
+  local p1 = { kingdom = "wei", getTableMark = function(_, k) return k == "heg__gouni" and { p2 } or {} end }
   assertEq(H.compareKingdomWith(p1, p2), false, "gouni blocks same kingdom")
   assertEq(H.compareKingdomWith(p1, p2, false, true), true, "ignore_gouni bypasses")
 end)
@@ -135,19 +140,20 @@ test("postLoad filters gamemode/ofl__gamemode/ol_gamemode and keeps Fk.game_mode
   assertEq(#Fk.packages["ol_gamemode"].game_modes, 0, "ol_gamemode emptied")
   assertEq(#Fk.packages["tuifujiang"].game_modes, 1, "tuifujiang untouched")
 
-  -- 关键：Fk.game_modes 引用仍保留，防客户端 preferedMode 报错
   assertEq(Fk.game_modes["m_3v3_mode"] ~= nil, true, "m_3v3_mode ref preserved")
   assertEq(Fk.game_modes["sgsh_mode"] ~= nil, true, "sgsh_mode ref preserved")
   assertEq(Fk.game_modes["rougelike1v1"] ~= nil, true, "rougelike1v1 ref preserved")
 end)
 
-test("does not shadow real packages/hegemony/util.lua when enabled", function()
-  package.loaded["packages.hegemony.util"] = nil
-  package.preload["packages.hegemony.util"] = nil
+test("does not wrap require when real hegemony/util.lua is enabled", function()
+  require = savedRequire
+  package = savedPackage
+  _G.__guojiang_compat_require_wrapped = nil
   FileIO.exists = function(p) return p == "packages/hegemony/util.lua" end
   json.decode = function() return {} end
   dofile("init.lua")
-  assertEq(package.preload["packages.hegemony.util"], nil, "preload should stay nil")
+  assertEq(_G.__guojiang_compat_require_wrapped, nil, "should not wrap")
+  assertEq(require, savedRequire, "require unchanged")
 end)
 
 print(string.format("\nSummary: %d passed, %d failed", passed, failed))
