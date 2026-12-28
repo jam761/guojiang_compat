@@ -152,6 +152,22 @@ if Fk and Fk.addPostLoadFunc then
       fk.qInfo(string.format("[guojiang_compat] Mode filter applied: total hidden=%d [%s]",
         totalHidden, table.concat(details, ", ")))
     end
+
+    -- 调整创房模式分组显示顺序：将 22血战·推副将（tuifujiang）排在 游戏模式（gamemode）之前
+    if Fk.package_names and type(Fk.package_names) == "table" then
+      local tfjIdx, gmIdx
+      for i, name in ipairs(Fk.package_names) do
+        if name == "tuifujiang" then tfjIdx = i end
+        if name == "gamemode" then gmIdx = i end
+      end
+      if tfjIdx and gmIdx and tfjIdx > gmIdx then
+        table.remove(Fk.package_names, tfjIdx)
+        table.insert(Fk.package_names, gmIdx, "tuifujiang")
+        if fk and fk.qInfo then
+          fk.qInfo("[guojiang_compat] Reordered Fk.package_names: tuifujiang placed before gamemode.")
+        end
+      end
+    end
   end)
 end
 

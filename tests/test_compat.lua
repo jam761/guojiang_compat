@@ -68,6 +68,7 @@ end
 
 Fk = {
   packages = {},
+  package_names = { "standard", "bloodybattle", "gamemode", "ofl__gamemode", "ol_gamemode", "tuifujiang" },
   game_modes = {},
   addPostLoadFunc = function(_, fn) table.insert(postLoadFuncs, fn) end,
   loadTranslationTable = function(_, _) end,
@@ -143,6 +144,10 @@ test("postLoad filters gamemode/ofl__gamemode/ol_gamemode and keeps Fk.game_mode
   assertEq(Fk.game_modes["m_3v3_mode"] ~= nil, true, "m_3v3_mode ref preserved")
   assertEq(Fk.game_modes["sgsh_mode"] ~= nil, true, "sgsh_mode ref preserved")
   assertEq(Fk.game_modes["rougelike1v1"] ~= nil, true, "rougelike1v1 ref preserved")
+
+  -- 验证排序：tuifujiang 排在 gamemode 之前
+  local order = table.concat(Fk.package_names, ",")
+  assertEq(order, "standard,bloodybattle,tuifujiang,gamemode,ofl__gamemode,ol_gamemode", "package_names order")
 end)
 
 test("does not wrap require when real hegemony/util.lua is enabled", function()
