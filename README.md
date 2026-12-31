@@ -5,15 +5,21 @@
 ## 功能
 
 1. **国战依赖解绑垫片（`packages.hegemony.util`）**
-   - 当服务器上未安装或已禁用 `hegemony` 包时，向 `package.preload["packages.hegemony.util"]` 注册等价的轻量 `compareKingdomWith` 实现；
+   - 当服务器上未安装或已禁用 `hegemony` 包时，包装全局 `require`（适配 FreeKill `package = nil` 沙盒）拦截 `require("packages.hegemony.util")` 并返回等价的轻量 `compareKingdomWith` 实现；
    - 让 `offline_new/pkg/piracy_s/skills/fubo.lua` 在**零改动**的前提下正常加载运行，避免后续 `upgrade offline_new` 产生 git 冲突；
    - 若环境中存在且启用了真实 `hegemony/util.lua`，本垫片不会抢占。
 
-2. **创房游戏模式列表裁剪**
+2. **创房游戏模式列表裁剪与排序调整**
    - **游戏模式（`gamemode`）**：仅保留 `欢乐斗地主`（`m_1v2_mode`）与 `2v2`（`m_2v2_mode`），隐藏其余 11 个子模式；
    - **线下游戏模式（`ofl__gamemode`）**：全部隐藏；
    - **OL游戏模式（`ol_gamemode`）**：全部隐藏；
-   - 仅从各包的 `game_modes` 数组移除，**保留 `Fk.game_modes[mode]` 引用不置 `nil`**，防止客户端因缓存的 `preferedMode` 触发弹窗报错。
+   - 仅从各包的 `game_modes` 数组移除，**保留 `Fk.game_modes[mode]` 引用不置 `nil`**，防止客户端因缓存的 `preferedMode` 触发弹窗报错；
+   - 调整 `Fk.package_names` 顺序，将 `tuifujiang`（`22血战·推副将`）排在 `gamemode` 之前。
+
+3. **缺失技能无侵入兜底**
+   - 在 `Fk:addPostLoadFunc` 中检查 `Fk.skill_skels`，仅当对应技能不存在时按标准流程补注册原版技能逻辑与翻译（若上游后续恢复则自动退让、不冲突）：
+   - `ol__dujin`（独进）：兜底 `bloodybattle` 包王战·凌操（`king_btl__lingcao`），解决上游 `ol` 包移除 `ol__dujin` 导致点击详情/对局报错；
+   - `zhendu`（鸩毒）：兜底 `sp` 包何太后（`hetaihou`），解决移除国战包 `hegemony` 后缺失基础版鸩毒技能的问题。
 
 ## 目录名与加载顺序
 
