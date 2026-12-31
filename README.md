@@ -21,6 +21,11 @@
    - `ol__dujin`（独进）：兜底 `bloodybattle` 包王战·凌操（`king_btl__lingcao`），解决上游 `ol` 包移除 `ol__dujin` 导致点击详情/对局报错；
    - `zhendu`（鸩毒）：兜底 `sp` 包何太后（`hetaihou`），解决移除国战包 `hegemony` 后缺失基础版鸩毒技能的问题。
 
+4. **统率模式与连续开局视角/座位安全修复**（全局保护 `血战3v3`、`22血战·推副将` 等所有控 AI 模式）
+   - 包装客户端 `Client.changeSelf`：对不存在的目标 ID 进行空值拦截，**严禁将全局 `Self` 置空**；在未开局或座位号尚未通过 `ArrangeSeats` 排齐之前禁止触发 `notifyUI("ChangeSelf")`，彻底杜绝 `RoomModel.qml` 将座位写入 `order[-1]` 导致桌面少一个座位；
+   - 包装客户端 `Client.startGame` 与 `Client.gameOver`：同房间连续开局或结算时自动将残留的 AI 视角归位回真人真身；
+   - 包装服务端 `Room.gameOver`：结算前归位全部玩家的 `_observers`，防止控 AI 视角串台。
+
 ## 目录名与加载顺序
 
 - 服务端安装目录名须保持为字母序排在 `offline_new` 之前的名称（推荐使用 `guojiang_compat`）。

@@ -10,6 +10,11 @@
 --   3. 缺失技能无侵入兜底（仅当对应技能骨架不存在时补注册，若上游恢复则自动退让）：
 --      - ol__dujin（独进）：兜底 bloodybattle 王战·凌操（king_btl__lingcao），因 ol 包已移除 ol__dujin；
 --      - zhendu（鸩毒）：兜底 sp 何太后（hetaihou），因该技能原本定义在已卸载的 hegemony 国战包中。
+--   4. 统率模式与连续开局视角安全修复（同时保护血战3v3、推副将及全服所有控AI模式）：
+--      - 客户端 Client:changeSelf 判空保护，严禁将全局 Self 置 nil；未完成排座前禁止触发
+--        notifyUI("ChangeSelf") 防止 RoomModel.qml 将座位写进 order[-1] 导致桌面少一个座位；
+--      - 客户端 Client:startGame / gameOver 自动将残留 AI 视角归位回真身，防止连续开局或
+--        RemovePlayer(旧AI) 错位；服务端 Room:gameOver 前归位 _observers。
 -- 注意：本包目录名以 g 开头，按字母序先于 offline_new 加载。
 
 local extension = Package:new("guojiang_compat", Package.SpecialPack)
@@ -274,6 +279,223 @@ local function installMissingFallbackSkills()
   end
 end
 
+-- ---------------------------------------------------------------------------
+-- 4. 统率模式与连续开局视角/座位安全修复（无侵入包装 Client & Room 类方法）
+-- ---------------------------------------------------------------------------
+local function resolveValidClientSelf(client, preferId)
+  if type(client.getPlayerById) ~= "function" then
+    return nil
+  end
+  if preferId then
+    local p = client:getPlayerById(preferId)
+    if p then return p end
+  end
+  if client._guojiang_real_self_id then
+    local p = client:getPlayerById(client._guojiang_real_self_id)
+    if p then return p end
+  end
+  if Self and Self.id then
+    local p = client:getPlayerById(Self.id)
+    if p then return p end
+  end
+  if client.client and type(client.client.getSelf) == "function" then
+    local sp = client.client:getSelf()
+    if sp and type(sp.getId) == "function" then
+      local p = client:getPlayerById(sp:getId())
+      if p then return p end
+    end
+  end
+  return nil
+end
+
+local function hasAllSeatsArranged(client)
+  if type(client.players) ~= "table" or #client.players == 0 then
+    return false
+  end
+  for _, p in ipairs(client.players) do
+    if not p.seat or p.seat <= 0 then
+      return false
+    end
+  end
+  return true
+end
+
+local function rememberRealSelfId(client)
+  if not client or client._guojiang_real_self_id then
+    return
+  end
+  if Self and type(Self.id) == "number" and Self.id > 0 then
+    client._guojiang_real_self_id = Self.id
+    return
+  end
+  if client.client and type(client.client.getSelf) == "function" then
+    local sp = client.client:getSelf()
+    if sp and type(sp.getId) == "function" then
+      local sid = sp:getId()
+      if type(sid) == "number" and sid > 0 then
+        client._guojiang_real_self_id = sid
+      end
+    end
+  end
+end
+
+local function patchClientClass(clientKlass)
+  if type(clientKlass) ~= "table" or clientKlass._guojiang_changeself_patched then
+    return false
+  end
+  clientKlass._guojiang_changeself_patched = true
+
+  -- 4.1 包装 enterRoom：刚进入房间时记录真实真人 ID
+  if type(clientKlass.enterRoom) == "function" then
+    local origEnterRoom = clientKlass.enterRoom
+    clientKlass.enterRoom = function(self, _data)
+      local ret = origEnterRoom(self, _data)
+      local cur = rawget(_G, "ClientInstance") or self
+      rememberRealSelfId(cur)
+      return ret
+    end
+  end
+
+  -- 4.2 包装 changeSelf：严禁 Self 变 nil；未排座时跳过 notifyUI("ChangeSelf") 防炸座位表
+  if type(clientKlass.changeSelf) == "function" then
+    local origChangeSelf = clientKlass.changeSelf
+    clientKlass.changeSelf = function(self, data)
+      rememberRealSelfId(self)
+      local pid = tonumber(data)
+      local target = (pid and type(self.getPlayerById) == "function") and self:getPlayerById(pid) or nil
+
+      if not target then
+        if fk and fk.qWarning then
+          fk.qWarning(string.format("[guojiang_compat] Ignored invalid ChangeSelf(pid=%s): player not found.", tostring(data)))
+        end
+        if not Self or not self:getPlayerById(Self.id) then
+          local fallback = resolveValidClientSelf(self, nil)
+          if fallback then
+            if self.client and type(self.client.changeSelf) == "function" then
+              self.client:changeSelf(fallback.id)
+            end
+            Self = fallback
+          end
+        end
+        return
+      end
+
+      -- 未开局或座位号尚未通过 ArrangeSeats 排好时，只同步底层 Self 不触发 QML changeSelf
+      -- 避免 RoomModel.qml 用 seatNumber==0 写 order[-1] 导致桌面少一个座位
+      if not self.gameStarted or not hasAllSeatsArranged(self) then
+        if self.client and type(self.client.changeSelf) == "function" then
+          self.client:changeSelf(pid)
+        end
+        Self = target
+        return
+      end
+
+      -- 已处于目标视角且 C++ 层一致时直接幂等返回，减少冗余重排
+      local cppSelfId = nil
+      if self.client and type(self.client.getSelf) == "function" then
+        local sp = self.client:getSelf()
+        if sp and type(sp.getId) == "function" then
+          cppSelfId = sp:getId()
+        end
+      end
+      if Self == target and cppSelfId == pid then
+        return
+      end
+
+      return origChangeSelf(self, data)
+    end
+  end
+
+  -- 4.3 包装 startGame：同一房间连续开局时，若 Self 残留为旧 AI 或失效，立即归位回真身
+  if type(clientKlass.startGame) == "function" then
+    local origStartGame = clientKlass.startGame
+    clientKlass.startGame = function(self, data, played_time)
+      rememberRealSelfId(self)
+      local needRestore = (Self == nil)
+        or (type(Self.id) == "number" and Self.id < 0)
+        or (type(self.getPlayerById) == "function" and not self:getPlayerById(Self.id))
+      if needRestore then
+        local realSelf = resolveValidClientSelf(self, self._guojiang_real_self_id)
+        if realSelf then
+          if self.client and type(self.client.changeSelf) == "function" then
+            self.client:changeSelf(realSelf.id)
+          end
+          Self = realSelf
+          if fk and fk.qInfo then
+            fk.qInfo(string.format("[guojiang_compat] Restored Self to real player %s on StartGame.", tostring(realSelf.id)))
+          end
+        end
+      end
+      return origStartGame(self, data, played_time)
+    end
+  end
+
+  -- 4.4 包装 gameOver：结算前若 Self 仍停留在 AI 视角，先安全归位回真身（防止随后 RemovePlayer(AI) 异常）
+  if type(clientKlass.gameOver) == "function" then
+    local origGameOver = clientKlass.gameOver
+    clientKlass.gameOver = function(self, jsonData)
+      rememberRealSelfId(self)
+      if not Self or (type(Self.id) == "number" and Self.id < 0) then
+        local realSelf = resolveValidClientSelf(self, self._guojiang_real_self_id)
+        if realSelf then
+          if self.client and type(self.client.changeSelf) == "function" then
+            self.client:changeSelf(realSelf.id)
+          end
+          Self = realSelf
+        end
+      end
+      return origGameOver(self, jsonData)
+    end
+  end
+
+  return true
+end
+
+local function patchRoomClass(roomKlass)
+  if type(roomKlass) ~= "table" or roomKlass._guojiang_gameover_patched then
+    return false
+  end
+  if type(roomKlass.gameOver) ~= "function" then
+    return false
+  end
+  roomKlass._guojiang_gameover_patched = true
+
+  local origRoomGameOver = roomKlass.gameOver
+  roomKlass.gameOver = function(self, winners)
+    -- 对局结束前先归位全部玩家的 _observers，防止统率视角串台残留到下一局
+    if type(self.players) == "table" then
+      for _, p in ipairs(self.players) do
+        if p and p._splayer then
+          p._observers = { p._splayer }
+        end
+      end
+    end
+    return origRoomGameOver(self, winners)
+  end
+  return true
+end
+
+local function installControllerSafetyPatches()
+  if not Fk or type(Fk.boardgames) ~= "table" then
+    return
+  end
+  local clientPatched, roomPatched = 0, 0
+  for _, bg in pairs(Fk.boardgames) do
+    if type(bg) == "table" then
+      if bg.client_klass and patchClientClass(bg.client_klass) then
+        clientPatched = clientPatched + 1
+      end
+      if bg.room_klass and patchRoomClass(bg.room_klass) then
+        roomPatched = roomPatched + 1
+      end
+    end
+  end
+  if (clientPatched > 0 or roomPatched > 0) and fk and fk.qInfo then
+    fk.qInfo(string.format("[guojiang_compat] Installed ChangeSelf/continuous-match safety patches (client=%d, room=%d).",
+      clientPatched, roomPatched))
+  end
+end
+
 if Fk and Fk.addPostLoadFunc then
   Fk:addPostLoadFunc(function()
     local totalHidden = 0
@@ -310,6 +532,9 @@ if Fk and Fk.addPostLoadFunc then
 
     -- 补注册缺失技能（仅当上游包未提供时生效）
     installMissingFallbackSkills()
+
+    -- 统率模式与连续开局视角/座位安全修复（全局生效于血战3v3、推副将及所有模式）
+    installControllerSafetyPatches()
   end)
 end
 
