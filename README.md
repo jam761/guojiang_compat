@@ -26,6 +26,13 @@
    - 包装客户端 `Client.startGame` 与 `Client.gameOver`：同房间连续开局或结算时自动将残留的 AI 视角归位回真人真身；
    - 包装服务端 `Room.gameOver`：结算前归位全部玩家的 `_observers`，防止控 AI 视角串台。
 
+5. **`xdfamily` 无侵入隔离补丁（保留 5 个特色模式，保持原版「血战3v3」与本服称号纯净）**
+   - 加载前自动对原版 `hx__3v3_mode` 与 `RoomBase.getSettings` 拍摄干净快照，并提前占坑阻止 `xdfamily` 包装 `server.task` 的 `TaskClass.resume` 假称号推送钩子；
+   - 在 `postLoad` 队尾还原原版「血战3v3」的 `ui_settings`、`logic`、`getWinner` 及 `3v3NewCards` / `3v3thegeneralsNum` 原生设置读取，阻断其默认移除乐不思蜀及 15 个私服选项入侵；
+   - 移除强行注入到 `tuifujiang`、`gamemode`、`standard` 等非 `xdfamily` 模式的借刀通用设置组；
+   - 清除 `rainbow_titles.*` 假称号外观、`HX_BroadcastRoomTitles` 广播与 `hx_title` 任务，绝不干扰本服原生 `guojiang_titles` 称号体系；
+   - 完整保留 `xdfamily_feature_pack` 下的 5 个特色模式（`双锋鏖鼎·双将血战`、`44竞技`、`龙虎问鼎`、`三将竞技`、`四将局`）及它们自身的设置与规则。
+
 ## 目录名与加载顺序
 
 - 服务端安装目录名须保持为字母序排在 `offline_new` 之前的名称（推荐使用 `guojiang_compat`）。

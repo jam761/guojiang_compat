@@ -23,6 +23,26 @@ end
 -- 模拟 FreeKill 沙盒：置 nil 全局 package！
 local savedRequire = require
 local savedPackage = package
+local mockModules = {}
+local MockTaskClass = {
+  resume = function(self, reason) return "orig_resume:" .. tostring(reason) end,
+}
+local MockRoomBase = {
+  getSettings = function(self, key)
+    local s = self.settings or {}
+    if type(s._mode) == "table" and s._mode[key] ~= nil then return s._mode[key] end
+    if type(s._game) == "table" and s._game[key] ~= nil then return s._game[key] end
+    return s[key]
+  end,
+}
+mockModules["server.task"] = MockTaskClass
+mockModules["core.roombase"] = MockRoomBase
+require = function(modname, ...)
+  if mockModules[modname] ~= nil then
+    return mockModules[modname]
+  end
+  return savedRequire(modname, ...)
+end
 package = nil
 
 table.contains = function(tbl, val)
@@ -125,6 +145,14 @@ Fk = {
   game_modes = {},
   skill_skels = {},
   skills = {},
+  title_styles = {
+    ["guojiang_titles.gold"] = { title = "先行纪念" },
+  },
+  task_defs = {},
+  Base = {
+    RoomBase = MockRoomBase,
+  },
+  post_load_func = postLoadFuncs,
   boardgames = {
     card_game = {
       client_klass = MockClientKlass,
@@ -149,6 +177,26 @@ Fk = {
   end,
 }
 
+local origHx3v3Logic = function() return "orig_hx3v3_logic" end
+local origHx3v3Winner = function() return "orig_hx3v3_winner" end
+local hx3v3Mode = {
+  name = "hx__3v3_mode",
+  ui_settings = {
+    {
+      title = "3v3_orig_group",
+      _children = {
+        { _settingsKey = "3v3NewCards", title = "应用村规卡牌" },
+        { _settingsKey = "3v3competition", title = "比赛规则" },
+      },
+    },
+  },
+  logic = origHx3v3Logic,
+  getWinner = origHx3v3Winner,
+  winner_getter = origHx3v3Winner,
+}
+Fk.game_modes["hx__3v3_mode"] = hx3v3Mode
+Fk.packages["bloodybattle"] = { game_modes = { hx3v3Mode } }
+
 Fk.packages["gamemode"] = {
   game_modes = makeModes({
     "m_1v2_mode", "m_1v2_brawl_mode", "m_2v2_mode", "m_1v1_mode",
@@ -171,6 +219,65 @@ Fk.packages["tuifujiang"] = {
 }
 
 local ext = dofile("init.lua")
+
+-- 模拟 xdfamily（字母 x）在 guojiang_compat（字母 g）之后加载并注入原版血战/其他模式/假称号
+local xdModes = makeModes({
+  "sf__blood_mode", "bp__competition_mode", "lhwd__mode",
+  "sj__competition_mode", "sj__four_mode",
+})
+Fk.packages["xdfamily_feature_pack"] = { game_modes = xdModes }
+Fk.packages["rainbow_titles"] = { game_modes = {} }
+Fk.__hx_settings_hook_installed = true
+
+-- 1) xdfamily 往所有模式第 1 位塞借刀组
+for _, gm in pairs(Fk.game_modes) do
+  gm.ui_settings = gm.ui_settings or {}
+  table.insert(gm.ui_settings, 1, { title = "hx_settings_common_group_title", _children = { { _settingsKey = "hxJiedaoNameLen" } } })
+  gm.__hx_common_group_patched = true
+end
+-- 2) xdfamily 篡改原版血战 3v3：删 3v3NewCards、塞 15 项私服设置组、改 logic 与 getWinner
+table.remove(hx3v3Mode.ui_settings[2]._children, 1)
+table.insert(hx3v3Mode.ui_settings, { title = "hx_settings_extra_rules_group_title", _children = { { _settingsKey = "hxIndulgenceCountNum" } } })
+hx3v3Mode.logic = function() return "xd_wrapped_logic" end
+hx3v3Mode.getWinner = function() return "xd_wrapped_winner" end
+hx3v3Mode.__hx_extra_rules_patched = true
+hx3v3Mode.__hx_logic_patched = true
+hx3v3Mode.__hx_fullwin_patched = true
+-- 3) xdfamily 注入假称号样式与全局广播
+Fk.title_styles["rainbow_titles.rainbowfamily"] = { title = "彩虹家族" }
+Fk.title_styles["rainbow_titles.dreamingsaint"] = { title = "大梦仙尊" }
+Fk.title_local_enabled = true
+Fk.task_defs["hx_title"] = { type = "hx_title" }
+local fakeBroadcastCalled = false
+HX_BroadcastRoomTitles = function() fakeBroadcastCalled = true end
+HX_TitleSnapshotArray = function() return { { id = "rainbow_titles.rainbowfamily" } } end
+HX_TITLE_EQUIPPED = { [44] = { id = "rainbow_titles.rainbowfamily" } }
+-- 4) xdfamily 包装 RoomBase.getSettings，篡改 hx__3v3_mode 的 3v3NewCards 和 3v3thegeneralsNum
+do
+  local xdOrigGet = MockRoomBase.getSettings
+  MockRoomBase.__hx_signature_deputy_patched = true
+  MockRoomBase.getSettings = function(self, key)
+    local gm = self.settings and self.settings.gameMode
+    if key == "3v3NewCards" and (gm == "hx__3v3_mode" or gm == "sj__four_mode" or gm == "sf__blood_mode") then
+      return false
+    end
+    if key == "3v3thegeneralsNum" then
+      return 0
+    end
+    if key == "enableDeputy" and gm == "sj__four_mode" then
+      return true
+    end
+    return xdOrigGet(self, key)
+  end
+end
+
+local function runAllPostLoadFuncs()
+  local i = 1
+  while i <= #postLoadFuncs do
+    postLoadFuncs[i]()
+    i = i + 1
+  end
+end
 
 test("works when global package is nil (FreeKill sandbox)", function()
   assertEq(package, nil, "global package must stay nil")
@@ -204,8 +311,9 @@ test("compareKingdomWith respects heg__gouni mark defensively", function()
 end)
 
 test("postLoad filters gamemode/ofl__gamemode/ol_gamemode and keeps Fk.game_modes refs", function()
-  assertEq(#postLoadFuncs, 1, "postLoad count")
-  postLoadFuncs[1]()
+  assertEq(#postLoadFuncs, 1, "initial postLoad count")
+  runAllPostLoadFuncs()
+  assertEq(#postLoadFuncs, 2, "xdfamily isolation appended to post_load_func tail")
 
   local gm = Fk.packages["gamemode"].game_modes
   assertEq(#gm, 2, "gamemode kept count")
@@ -354,6 +462,75 @@ test("ChangeSelf & continuous-match safety patches protect Self and seats", func
   assertEq(#r.players[2]._observers, 1, "bot observer cleaned")
   assertEq(r.players[2]._observers[1], sp2, "bot observer is self")
   assertEq(r.over_winners, "1183", "orig Room:gameOver ran")
+end)
+
+test("xdfamily isolation (option 2): restores hx__3v3_mode, strips fake titles, preserves 5 new modes", function()
+  -- 1. TaskClass.resume 提前占坑阻止假称号自动推送
+  assertEq(MockTaskClass.__hx_title_autopush, true, "TaskClass.__hx_title_autopush pre-blocked")
+
+  -- 2. 原版血战 3v3 完全还原且保留防重入占坑标记
+  assertEq(#hx3v3Mode.ui_settings, 1, "hx3v3 ui_settings restored to 1 group")
+  assertEq(hx3v3Mode.ui_settings[1].title, "3v3_orig_group", "hx3v3 orig group kept")
+  assertEq(#hx3v3Mode.ui_settings[1]._children, 2, "hx3v3 3v3NewCards restored")
+  assertEq(hx3v3Mode.ui_settings[1]._children[1]._settingsKey, "3v3NewCards", "3v3NewCards key restored")
+  assertEq(hx3v3Mode.logic, origHx3v3Logic, "hx3v3 logic restored")
+  assertEq(hx3v3Mode.getWinner, origHx3v3Winner, "hx3v3 getWinner restored")
+  assertEq(hx3v3Mode.__hx_extra_rules_patched, true, "hx3v3 re-entry guard kept")
+  assertEq(hx3v3Mode.__hx_common_group_patched, true, "hx3v3 common re-entry guard kept")
+
+  -- 3. 非 xdfamily 模式的借刀设置组已移除，5 个 xdfamily 新模式完整保留
+  assertEq(#Fk.game_modes["tuifujiang"].ui_settings, 0, "tuifujiang jiedao group stripped")
+  assertEq(#Fk.game_modes["m_2v2_mode"].ui_settings, 0, "m_2v2_mode jiedao group stripped")
+  for _, name in ipairs({ "sf__blood_mode", "bp__competition_mode", "lhwd__mode", "sj__competition_mode", "sj__four_mode" }) do
+    assertEq(#Fk.game_modes[name].ui_settings, 1, name .. " kept its own settings")
+    assertEq(Fk.game_modes[name].ui_settings[1].title, "hx_settings_common_group_title", name .. " common group kept")
+  end
+
+  -- 4. 假称号体系彻底屏蔽，本服 guojiang_titles 完好保留
+  assertEq(Fk.title_styles["rainbow_titles.rainbowfamily"], nil, "rainbowfamily removed")
+  assertEq(Fk.title_styles["rainbow_titles.dreamingsaint"], nil, "dreamingsaint removed")
+  assertEq(Fk.title_styles["guojiang_titles.gold"] ~= nil, true, "guojiang_titles preserved")
+  assertEq(Fk.title_local_enabled, false, "title_local_enabled reset")
+  assertEq(Fk.task_defs["hx_title"], nil, "hx_title task removed")
+  HX_BroadcastRoomTitles({})
+  assertEq(fakeBroadcastCalled, false, "HX_BroadcastRoomTitles neutralized")
+  assertEq(#HX_TitleSnapshotArray(), 0, "HX_TitleSnapshotArray empty")
+
+  -- 5. RoomBase.getSettings 隔离验证
+  local hxRoom = setmetatable({
+    settings = {
+      gameMode = "hx__3v3_mode",
+      ["3v3NewCards"] = true,
+      ["3v3thegeneralsNum"] = 2,
+      ["3v3signatureDeputy"] = true,
+      ["hx3v3globalBan"] = true,
+      ["hxIndulgenceEffect"] = "hx_indulgence_effect_self",
+      ["hxJiedaoNameLen"] = true,
+    },
+  }, { __index = MockRoomBase })
+  assertEq(hxRoom:getSettings("3v3NewCards"), true, "hx3v3 3v3NewCards restored")
+  assertEq(hxRoom:getSettings("3v3thegeneralsNum"), 2, "hx3v3 3v3thegeneralsNum restored")
+  assertEq(hxRoom:getSettings("hxIndulgenceCountNum"), 0, "hx3v3 indulgence count forced 0")
+  assertEq(hxRoom:getSettings("hxIndulgenceEffect"), nil, "hx3v3 indulgence effect blocked")
+  assertEq(hxRoom:getSettings("3v3signatureDeputy"), false, "hx3v3 signatureDeputy blocked")
+  assertEq(hxRoom:getSettings("hx3v3globalBan"), false, "hx3v3 globalBan blocked")
+  assertEq(hxRoom:getSettings("hxJiedaoNameLen"), false, "hx3v3 jiedao blocked")
+  assertEq(hxRoom.settings["3v3signatureDeputy"], nil, "hx3v3 stale setting sanitized")
+  assertEq(hxRoom.settings["hx3v3globalBan"], nil, "hx3v3 stale globalBan sanitized")
+
+  -- 非 xdfamily 模式（如推副将）借刀开关返回 false
+  local tfjRoom = setmetatable({
+    settings = { gameMode = "tuifujiang", hxJiedaoNameLen = true },
+  }, { __index = MockRoomBase })
+  assertEq(tfjRoom:getSettings("hxJiedaoNameLen"), false, "tuifujiang jiedao blocked")
+
+  -- xdfamily 5 个特色模式完整走 xdfamily 自己的 getSettings
+  local sj4Room = setmetatable({
+    settings = { gameMode = "sj__four_mode", ["3v3NewCards"] = true, hxIndulgenceCountNum = 2 },
+  }, { __index = MockRoomBase })
+  assertEq(sj4Room:getSettings("enableDeputy"), true, "sj__four_mode keeps xdfamily enableDeputy=true")
+  assertEq(sj4Room:getSettings("3v3NewCards"), false, "sj__four_mode keeps xdfamily 3v3NewCards=false")
+  assertEq(sj4Room:getSettings("hxIndulgenceCountNum"), 2, "sj__four_mode keeps indulgence setting")
 end)
 
 test("does not wrap require when real hegemony/util.lua is enabled", function()

@@ -15,9 +15,114 @@
 --        notifyUI("ChangeSelf") 防止 RoomModel.qml 将座位写进 order[-1] 导致桌面少一个座位；
 --      - 客户端 Client:startGame / gameOver 自动将残留 AI 视角归位回真身，防止连续开局或
 --        RemovePlayer(旧AI) 错位；服务端 Room:gameOver 前归位 _observers。
--- 注意：本包目录名以 g 开头，按字母序先于 offline_new 加载。
+--   5. xdfamily 无侵入隔离补丁（保留「小弟家族乐园」5 个特色模式，保持原版血战3v3与称号纯净）：
+--      - 还原原版「血战3v3」（hx__3v3_mode）的 ui_settings / logic / getWinner，并恢复其
+--        3v3NewCards 与 3v3thegeneralsNum 原生设置读取，阻断默认删乐不思蜀与私服规则入侵；
+--      - 移除强行注入到推副将/游戏模式/标准身份等非 xdfamily 模式的借刀通用设置组；
+--      - 屏蔽 xdfamily 的 rainbow_titles 假称号外观、HX_BroadcastRoomTitles 广播与
+--        TaskClass.resume 自动推送钩子，防止覆盖本服原生 guojiang_titles 称号系统；
+--      - 完整保留 xdfamily 5 个特色模式（双锋鏖鼎/44竞技/龙虎问鼎/三将竞技/四将局）自身功能。
+-- 注意：本包目录名以 g 开头，按字母序先于 offline_new 与 xdfamily 加载。
 
 local extension = Package:new("guojiang_compat", Package.SpecialPack)
+
+-- ---------------------------------------------------------------------------
+-- 0. xdfamily 加载前预快照与假称号推送预阻断（本包 g 开头，早于 xdfamily 加载）
+-- ---------------------------------------------------------------------------
+local XDFAMILY_FEATURE_MODES = {
+  ["sf__blood_mode"] = true,       -- 双锋鏖鼎·双将血战
+  ["bp__competition_mode"] = true, -- 44竞技
+  ["lhwd__mode"] = true,           -- 龙虎问鼎
+  ["sj__competition_mode"] = true, -- 三将竞技
+  ["sj__four_mode"] = true,        -- 四将局
+}
+
+local XD_BLOCKED_BOOL_KEYS = {
+  ["3v3signatureDeputy"] = true,
+  ["hx3v3oddComp"] = true,
+  ["hx3v3endTurnOnDeath"] = true,
+  ["hx3v3swapSkillFix"] = true,
+  ["hx3v3competitionFullWin"] = true,
+  ["hx3v3doubleBan"] = true,
+  ["hx3v3doubleBanScheme"] = true,
+  ["hx3v3dualPool"] = true,
+  ["hx3v3globalBan"] = true,
+  ["hx3v3globalBanCount"] = true,
+  ["hx3v3noPair"] = true,
+  ["hx3v3pairScheme"] = true,
+  ["hxJiedaoNameLen"] = true,
+  ["3v3deputyExtraArmor"] = true,
+}
+
+local function deepCopyValue(val, seen)
+  if type(val) ~= "table" then
+    return val
+  end
+  seen = seen or {}
+  if seen[val] then
+    return seen[val]
+  end
+  local copy = {}
+  seen[val] = copy
+  for k, v in pairs(val) do
+    copy[deepCopyValue(k, seen)] = deepCopyValue(v, seen)
+  end
+  local mt = getmetatable(val)
+  if mt ~= nil then
+    setmetatable(copy, mt)
+  end
+  return copy
+end
+
+local function findRoomBaseClass()
+  if type(Fk) == "table" and type(Fk.Base) == "table" and type(Fk.Base.RoomBase) == "table" then
+    return Fk.Base.RoomBase
+  end
+  local okRB, rb = pcall(require, "core.roombase")
+  if okRB and type(rb) == "table" then
+    return rb
+  end
+  local gRB = rawget(_G, "RoomBase")
+  if type(gRB) == "table" then
+    return gRB
+  end
+  return nil
+end
+
+-- 在 bloodybattle（b）已加载、xdfamily（x）尚未加载的窗口期拍下原版血战3v3干净快照
+local hx3v3OrigSnapshot = nil
+do
+  local m = Fk and Fk.game_modes and Fk.game_modes["hx__3v3_mode"]
+  if type(m) == "table" and not m.__hx_extra_rules_patched then
+    hx3v3OrigSnapshot = {
+      ui_settings = type(m.ui_settings) == "table" and deepCopyValue(m.ui_settings) or nil,
+      logic = m.logic,
+      getWinner = m.getWinner,
+      winner_getter = m.winner_getter,
+    }
+  end
+end
+
+-- 拍下未被 xdfamily 包装前的 RoomBase.getSettings 原始函数引用
+local origRoomBaseGetSettings = nil
+do
+  local RB = findRoomBaseClass()
+  if type(RB) == "table" and type(RB.getSettings) == "function"
+      and not rawget(RB, "__hx_signature_deputy_patched") then
+    origRoomBaseGetSettings = RB.getSettings
+  end
+end
+
+-- 提前占坑阻止 xdfamily 包装 server.task 的 TaskClass.resume（防止每次 LobbyTask 强推假 TitleProfile 覆盖真称号）
+do
+  local okTask, TaskClass = pcall(require, "server.task")
+  if okTask and type(TaskClass) == "table" and not rawget(TaskClass, "__hx_title_autopush") then
+    rawset(TaskClass, "__hx_title_autopush", true)
+    if fk and fk.qInfo then
+      fk.qInfo("[guojiang_compat] Pre-blocked xdfamily TaskClass.resume title auto-push hook.")
+    end
+  end
+end
 
 -- ---------------------------------------------------------------------------
 -- 1. packages.hegemony.util 轻量垫片（适配 FreeKill 沙盒：package = nil）
@@ -496,6 +601,209 @@ local function installControllerSafetyPatches()
   end
 end
 
+-- ---------------------------------------------------------------------------
+-- 5. xdfamily 无侵入隔离补丁（在全部包加载后的 postLoad 队尾执行）
+-- ---------------------------------------------------------------------------
+local function rawRoomSetting(room, key)
+  local t = type(room) == "table" and rawget(room, "settings") or nil
+  if type(t) ~= "table" then
+    return nil
+  end
+  if type(t._mode) == "table" and t._mode[key] ~= nil then
+    return t._mode[key]
+  end
+  if type(t._game) == "table" and t._game[key] ~= nil then
+    return t._game[key]
+  end
+  return t[key]
+end
+
+local function sanitizeHx3v3RoomSettings(room)
+  if type(room) ~= "table" or rawget(room, "__guojiang_hx3v3_sanitized") then
+    return
+  end
+  local t = rawget(room, "settings")
+  if type(t) ~= "table" then
+    return
+  end
+  rawset(room, "__guojiang_hx3v3_sanitized", true)
+  local buckets = { t }
+  if type(t._mode) == "table" then table.insert(buckets, t._mode) end
+  if type(t._game) == "table" then table.insert(buckets, t._game) end
+  for _, b in ipairs(buckets) do
+    for k in pairs(XD_BLOCKED_BOOL_KEYS) do
+      if b[k] ~= nil then
+        b[k] = nil
+      end
+    end
+    if b["hxIndulgenceEffect"] ~= nil then
+      b["hxIndulgenceEffect"] = nil
+    end
+    if b["hxIndulgenceCount"] ~= nil then
+      b["hxIndulgenceCount"] = nil
+    end
+    if b["hxIndulgenceCountNum"] ~= nil then
+      b["hxIndulgenceCountNum"] = 0
+    end
+  end
+end
+
+local function stripSettingsGroupByTitle(uiSettings, targetTitle)
+  if type(uiSettings) ~= "table" then
+    return 0
+  end
+  local removed = 0
+  for i = #uiSettings, 1, -1 do
+    local grp = uiSettings[i]
+    if type(grp) == "table" and grp.title == targetTitle then
+      table.remove(uiSettings, i)
+      removed = removed + 1
+    end
+  end
+  return removed
+end
+
+local function installXdfamilyGetSettingsIsolation()
+  local RB = findRoomBaseClass()
+  if type(RB) ~= "table" or type(RB.getSettings) ~= "function" then
+    return false
+  end
+  if rawget(RB, "__guojiang_xd_getsettings_isolated") then
+    return false
+  end
+  if not rawget(RB, "__hx_signature_deputy_patched") then
+    return false
+  end
+  rawset(RB, "__guojiang_xd_getsettings_isolated", true)
+
+  local xdGetSettings = RB.getSettings
+  local cleanOrigGet = origRoomBaseGetSettings
+  RB.getSettings = function(self, key)
+    if type(rawget(self, "settings")) ~= "table" then
+      return nil
+    end
+    local gm = rawRoomSetting(self, "gameMode")
+    if gm == "hx__3v3_mode" then
+      sanitizeHx3v3RoomSettings(self)
+      if key == "hxIndulgenceCountNum" or key == "hxIndulgenceCount" then
+        return 0
+      end
+      if key == "hxIndulgenceEffect" then
+        return nil
+      end
+      if XD_BLOCKED_BOOL_KEYS[key] then
+        return false
+      end
+      if type(cleanOrigGet) == "function" then
+        return cleanOrigGet(self, key)
+      end
+      return rawRoomSetting(self, key)
+    end
+    if gm and not XDFAMILY_FEATURE_MODES[gm] then
+      if key == "hxJiedaoNameLen" then
+        return false
+      end
+    end
+    return xdGetSettings(self, key)
+  end
+  return true
+end
+
+local function isolateXdfamilySideEffects()
+  if not Fk then
+    return
+  end
+
+  local xdDetected = (type(Fk.packages) == "table" and (Fk.packages["xdfamily_feature_pack"] ~= nil or Fk.packages["rainbow_titles"] ~= nil))
+    or Fk.__hx_settings_hook_installed == true
+    or type(rawget(_G, "HX_BroadcastRoomTitles")) == "function"
+  if not xdDetected then
+    return
+  end
+
+  local restoredHx3v3 = false
+  local cleanedCommonModes = 0
+  local removedTitleStyles = 0
+  local removedTasks = 0
+
+  -- 5.1 完整还原原版「血战3v3」（hx__3v3_mode），并保留防重入占坑标记阻断 tryLatePatches 再次注入
+  local hxMode = type(Fk.game_modes) == "table" and Fk.game_modes["hx__3v3_mode"] or nil
+  if type(hxMode) == "table" then
+    if hx3v3OrigSnapshot then
+      hxMode.ui_settings = hx3v3OrigSnapshot.ui_settings and deepCopyValue(hx3v3OrigSnapshot.ui_settings) or hxMode.ui_settings
+      hxMode.logic = hx3v3OrigSnapshot.logic
+      hxMode.getWinner = hx3v3OrigSnapshot.getWinner
+      hxMode.winner_getter = hx3v3OrigSnapshot.winner_getter
+    else
+      stripSettingsGroupByTitle(hxMode.ui_settings, "hx_settings_common_group_title")
+      stripSettingsGroupByTitle(hxMode.ui_settings, "hx_settings_extra_rules_group_title")
+    end
+    -- 占坑防重入：阻止 xdfamily 运行期 tryLatePatches() 再次调用 onAnyModeRegistered / onHxModeRegistered
+    hxMode.__hx_common_group_patched = true
+    hxMode.__hx_extra_rules_patched = true
+    hxMode.__hx_logic_patched = true
+    hxMode.__hx_fullwin_patched = true
+    restoredHx3v3 = true
+  end
+
+  -- 5.2 清理非 xdfamily 模式被强行塞入的借刀通用设置组（保留 5 个特色模式自身全部设置）
+  if type(Fk.game_modes) == "table" then
+    for modeName, mode in pairs(Fk.game_modes) do
+      if type(mode) == "table" and not XDFAMILY_FEATURE_MODES[modeName] then
+        local n = stripSettingsGroupByTitle(mode.ui_settings, "hx_settings_common_group_title")
+        if n > 0 then
+          cleanedCommonModes = cleanedCommonModes + 1
+        end
+        mode.__hx_common_group_patched = true
+      end
+    end
+  end
+
+  -- 5.3 彻底屏蔽 xdfamily 假称号外观与房间广播逻辑，避免干扰本服原生 guojiang_titles
+  if type(Fk.title_styles) == "table" then
+    local toRemove = {}
+    for id in pairs(Fk.title_styles) do
+      if type(id) == "string" and id:sub(1, 15) == "rainbow_titles." then
+        table.insert(toRemove, id)
+      end
+    end
+    for _, id in ipairs(toRemove) do
+      Fk.title_styles[id] = nil
+      removedTitleStyles = removedTitleStyles + 1
+    end
+  end
+  Fk.title_local_enabled = false
+  Fk.title_test_enabled = false
+
+  if rawget(_G, "HX_BroadcastRoomTitles") ~= nil then
+    rawset(_G, "HX_BroadcastRoomTitles", function() end)
+  end
+  if rawget(_G, "HX_TitleSnapshotArray") ~= nil then
+    rawset(_G, "HX_TitleSnapshotArray", function() return {} end)
+  end
+  if rawget(_G, "HX_TITLE_EQUIPPED") ~= nil then
+    rawset(_G, "HX_TITLE_EQUIPPED", {})
+  end
+
+  for _, field in ipairs({ "task_defs", "_task_defs" }) do
+    local tbl = Fk[field]
+    if type(tbl) == "table" and tbl["hx_title"] ~= nil then
+      tbl["hx_title"] = nil
+      removedTasks = removedTasks + 1
+    end
+  end
+
+  -- 5.4 最外层 RoomBase.getSettings 隔离守卫：恢复原版血战3v3全部原生设置，阻断默认减乐不思蜀
+  local isolatedGetSettings = installXdfamilyGetSettingsIsolation()
+
+  if fk and fk.qInfo then
+    fk.qInfo(string.format(
+      "[guojiang_compat] xdfamily isolated (option 2): hx3v3_restored=%s, cleaned_common_modes=%d, removed_title_styles=%d, removed_tasks=%d, getsettings_isolated=%s",
+      tostring(restoredHx3v3), cleanedCommonModes, removedTitleStyles, removedTasks, tostring(isolatedGetSettings)
+    ))
+  end
+end
+
 if Fk and Fk.addPostLoadFunc then
   Fk:addPostLoadFunc(function()
     local totalHidden = 0
@@ -535,6 +843,13 @@ if Fk and Fk.addPostLoadFunc then
 
     -- 统率模式与连续开局视角/座位安全修复（全局生效于血战3v3、推副将及所有模式）
     installControllerSafetyPatches()
+
+    -- 将 xdfamily 隔离清理追加到 post_load_func 队尾，确保晚于 xdfamily 自身加载及回调执行
+    if type(Fk.post_load_func) == "table" then
+      table.insert(Fk.post_load_func, isolateXdfamilySideEffects)
+    else
+      isolateXdfamilySideEffects()
+    end
   end)
 end
 
