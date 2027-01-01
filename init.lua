@@ -425,8 +425,12 @@ local function hasAllSeatsArranged(client)
   return true
 end
 
+local function isPassiveViewer(client)
+  return type(client) == "table" and (client.observing == true or client.replaying == true)
+end
+
 local function rememberRealSelfId(client)
-  if not client or client._guojiang_real_self_id then
+  if not client or client._guojiang_real_self_id or isPassiveViewer(client) then
     return
   end
   if Self and type(Self.id) == "number" and Self.id > 0 then
@@ -450,13 +454,29 @@ local function patchClientClass(clientKlass)
   end
   clientKlass._guojiang_changeself_patched = true
 
-  -- 4.1 包装 enterRoom：刚进入房间时记录真实真人 ID
+  -- 4.1 包装 enterRoom & changeRoom：进房及房主改配置重建 ClientInstance 时记录/继承真实真人 ID
   if type(clientKlass.enterRoom) == "function" then
     local origEnterRoom = clientKlass.enterRoom
     clientKlass.enterRoom = function(self, _data)
       local ret = origEnterRoom(self, _data)
       local cur = rawget(_G, "ClientInstance") or self
       rememberRealSelfId(cur)
+      return ret
+    end
+  end
+
+  if type(clientKlass.changeRoom) == "function" then
+    local origChangeRoom = clientKlass.changeRoom
+    clientKlass.changeRoom = function(self, _data)
+      local prevRealId = (type(self) == "table" and not isPassiveViewer(self)) and self._guojiang_real_self_id or nil
+      local ret = origChangeRoom(self, _data)
+      local cur = rawget(_G, "ClientInstance") or self
+      if type(cur) == "table" and not isPassiveViewer(cur) then
+        if prevRealId and not cur._guojiang_real_self_id then
+          cur._guojiang_real_self_id = prevRealId
+        end
+        rememberRealSelfId(cur)
+      end
       return ret
     end
   end
@@ -473,7 +493,7 @@ local function patchClientClass(clientKlass)
         if fk and fk.qWarning then
           fk.qWarning(string.format("[guojiang_compat] Ignored invalid ChangeSelf(pid=%s): player not found.", tostring(data)))
         end
-        if not Self or not self:getPlayerById(Self.id) then
+        if not Self or (not isPassiveViewer(self) and not self:getPlayerById(Self.id)) then
           local fallback = resolveValidClientSelf(self, nil)
           if fallback then
             if self.client and type(self.client.changeSelf) == "function" then
@@ -483,6 +503,11 @@ local function patchClientClass(clientKlass)
           end
         end
         return
+      end
+
+      -- 旁观或录像回放且目标有效时直接放行，不干预旁观自由切换视角
+      if isPassiveViewer(self) then
+        return origChangeSelf(self, data)
       end
 
       -- 未开局或座位号尚未通过 ArrangeSeats 排好时，只同步底层 Self 不触发 QML changeSelf
@@ -511,10 +536,17 @@ local function patchClientClass(clientKlass)
     end
   end
 
-  -- 4.3 包装 startGame：同一房间连续开局时，若 Self 残留为旧 AI 或失效，立即归位回真身
+  -- 4.3 包装 startGame：同一房间连续开局时，若 Self 残留为旧 AI 或失效，立即归位回真身（旁观/回放除外）
   if type(clientKlass.startGame) == "function" then
     local origStartGame = clientKlass.startGame
     clientKlass.startGame = function(self, data, played_time)
+      if isPassiveViewer(self) then
+        if Self == nil then
+          local fallback = resolveValidClientSelf(self, nil)
+          if fallback then Self = fallback end
+        end
+        return origStartGame(self, data, played_time)
+      end
       rememberRealSelfId(self)
       local needRestore = (Self == nil)
         or (type(Self.id) == "number" and Self.id < 0)
@@ -535,10 +567,17 @@ local function patchClientClass(clientKlass)
     end
   end
 
-  -- 4.4 包装 gameOver：结算前若 Self 仍停留在 AI 视角，先安全归位回真身（防止随后 RemovePlayer(AI) 异常）
+  -- 4.4 包装 gameOver：结算前若 Self 仍停留在 AI 视角，先安全归位回真身（旁观/回放除外）
   if type(clientKlass.gameOver) == "function" then
     local origGameOver = clientKlass.gameOver
     clientKlass.gameOver = function(self, jsonData)
+      if isPassiveViewer(self) then
+        if Self == nil then
+          local fallback = resolveValidClientSelf(self, nil)
+          if fallback then Self = fallback end
+        end
+        return origGameOver(self, jsonData)
+      end
       rememberRealSelfId(self)
       if not Self or (type(Self.id) == "number" and Self.id < 0) then
         local realSelf = resolveValidClientSelf(self, self._guojiang_real_self_id)

@@ -117,6 +117,19 @@ end
 local uiNotifies = {}
 local MockClientKlass = {
   enterRoom = function(self) return true end,
+  changeRoom = function(self)
+    -- 模拟 ClientBase:changeRoom 重建 ClientInstance
+    local rebuilt = setmetatable({
+      observing = self.observing,
+      replaying = self.replaying,
+      players = self.players,
+      client = self.client,
+      getPlayerById = self.getPlayerById,
+      notifyUI = self.notifyUI,
+    }, { __index = getmetatable(self).__index })
+    ClientInstance = rebuilt
+    return true
+  end,
   changeSelf = function(self, data)
     local pid = tonumber(data)
     self.client:changeSelf(pid)
@@ -448,7 +461,39 @@ test("ChangeSelf & continuous-match safety patches protect Self and seats", func
   assertEq(Self, pHuman, "GameOver restored Self to human")
   assertEq(cppId, 1183, "GameOver restored cppId to human")
 
-  -- 6. 服务端 Room:gameOver 前自动归位 _observers
+  -- 6. 房主改配置触发 changeRoom 重建 ClientInstance 时，真身 ID 仍被完整继承
+  Self = pBot
+  ClientInstance = cli
+  cli:changeRoom({})
+  assertEq(ClientInstance ~= cli, true, "changeRoom rebuilt ClientInstance")
+  assertEq(ClientInstance._guojiang_real_self_id, 1183, "rebuilt ClientInstance inherited real self id")
+  ClientInstance:startGame({})
+  assertEq(Self, pHuman, "StartGame after changeRoom still restores Self to human")
+  ClientInstance = nil
+
+  -- 7. 旁观者（observing=true）自由旁观 AI 视角时，结算与开局绝不误篡改旁观视角，但仍拦截无效 pid
+  local obsSelf = { id = 9999, seat = 0 } -- 开局前旁观者本人不在 players 中
+  local obsCli = setmetatable({
+    observing = true,
+    gameStarted = false,
+    players = { pHuman, pBot },
+    client = cli.client,
+    getPlayerById = cli.getPlayerById,
+    notifyUI = cli.notifyUI,
+  }, { __index = MockClientKlass })
+  Self = obsSelf
+  obsCli:enterRoom({})
+  assertEq(obsCli._guojiang_real_self_id, nil, "observer must not record fake real_self_id")
+  obsCli:startGame({})
+  assertEq(Self, obsSelf, "pre-game observer Self (absent from players) untouched on StartGame")
+  obsCli:changeSelf(-1)
+  assertEq(Self, pBot, "observer can freely switch to bot perspective")
+  obsCli:gameOver("1183")
+  assertEq(Self, pBot, "observer watching bot untouched on GameOver")
+  obsCli:changeSelf(-999)
+  assertEq(Self, pBot, "observer still protected against nil Self on invalid pid")
+
+  -- 8. 服务端 Room:gameOver 前自动归位 _observers
   local sp1, sp2 = { id = 1183 }, { id = -1 }
   local r = setmetatable({
     players = {
